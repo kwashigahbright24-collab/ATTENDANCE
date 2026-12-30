@@ -12,7 +12,7 @@ def get_sheets():
     info = dict(st.secrets["gcp_service_account"])
     info["private_key"] = info["private_key"].replace("\\n", "\n")
     creds = Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/spreadsheets"])
-    book = gspread.authorize(creds).open("AttendanceDB")
+    book = gspread.authorize(creds).open_by_key("1x2-sMD2c1MDSL6-9h-oHq1eHqphlRSnllY2w5pwEwDU")
     return book.worksheet("Attendance"), book.worksheet("Students")
 
 att_ws, stu_ws = get_sheets()
