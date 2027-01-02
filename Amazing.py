@@ -12,7 +12,7 @@ st.write("Mark who came to class today")
 
 # --- GOOGLE SHEETS CONNECTION ---
 @st.cache_resource
-def get_sheet():
+def get_client():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -23,7 +23,58 @@ def get_sheet():
     except Exception:
         creds = Credentials.from_service_account_file("credentials.json", scopes=scopes)
     client = gspread.authorize(creds)
-    return client.open("AttendanceDB").sheet1
+    return client
+
+def get_spreadsheet():
+    client = get_client()
+    return client.open("AttendanceDB")
+
+def get_sheet():
+    return get_spreadsheet().sheet1
+
+def get_student_sheet():
+    spreadsheet = get_spreadsheet()
+    try:
+        student_sheet = spreadsheet.worksheet("Student")
+    except gspread.WorksheetNotFound:
+        student_sheet = spreadsheet.add_worksheet(title="Student", rows=1000, cols=2)
+        student_sheet.append_row(["Class", "Name"])
+    return student_sheet
+
+def load_roster_from_sheet(class_name, roster_file):
+    student_sheet = get_student_sheet()
+    values = student_sheet.get_all_values()
+    names = []
+    for row in values[1:]:
+        if len(row) >= 2 and row[0] == class_name and row[1].strip() != "":
+            names.append(row[1].strip().upper())
+    if len(names) == 0 and os.path.exists(roster_file):
+        old_roster = pd.read_csv(roster_file)
+        if "Name" in old_roster.columns:
+            for old_name in old_roster["Name"].dropna().tolist():
+                clean_old_name = str(old_name).strip().upper()
+                if clean_old_name != "" and clean_old_name not in names:
+                    student_sheet.append_row([class_name, clean_old_name])
+                    names.append(clean_old_name)
+    return pd.DataFrame({"Name": names})
+
+def add_name_to_student_sheet(class_name, name):
+    clean_name = name.strip().upper()
+    student_sheet = get_student_sheet()
+    values = student_sheet.get_all_values()
+    for row in values[1:]:
+        if len(row) >= 2 and row[0] == class_name and row[1].strip().upper() == clean_name:
+            return
+    student_sheet.append_row([class_name, clean_name])
+
+def remove_name_from_student_sheet(class_name, name):
+    clean_name = name.strip().upper()
+    student_sheet = get_student_sheet()
+    values = student_sheet.get_all_values()
+    for i in range(len(values), 1, -1):
+        row = values[i - 1]
+        if len(row) >= 2 and row[0] == class_name and row[1].strip().upper() == clean_name:
+            student_sheet.delete_rows(i)
 
 def sync_class_to_sheet(today, class_name, new_rows):
     sheet = get_sheet()
@@ -78,10 +129,15 @@ st.divider()
 # --- 1. CLASS LIST ---
 st.subheader(f"📝 Class List - {class_name} - Add Names Once")
 
-if os.path.exists(ROSTER_FILE):
-    roster = pd.read_csv(ROSTER_FILE)
-else:
-    roster = pd.DataFrame(columns=["Name"])
+try:
+    roster = load_roster_from_sheet(class_name, ROSTER_FILE)
+    roster.to_csv(ROSTER_FILE, index=False)
+except Exception as e:
+    st.error(f"Could not load Class List from Google Sheet: {e}")
+    if os.path.exists(ROSTER_FILE):
+        roster = pd.read_csv(ROSTER_FILE)
+    else:
+        roster = pd.DataFrame(columns=["Name"])
 
 with st.form(f"roster_form_{safe_name}", clear_on_submit=True):
     new_student = st.text_input("Type new student name to add to this class list")
@@ -92,10 +148,15 @@ with st.form(f"roster_form_{safe_name}", clear_on_submit=True):
         elif new_student.strip().upper() in roster["Name"].tolist():
             st.warning(f"{new_student.strip().upper()} is already in this class list!")
         else:
-            roster = pd.concat([roster, pd.DataFrame([{"Name": new_student.strip().upper()}])], ignore_index=True)
-            roster.to_csv(ROSTER_FILE, index=False)
-            st.success(f"Added {new_student.strip().upper()} to {class_name}")
-            st.rerun()
+            try:
+                with st.spinner("Sending name to Google Sheet..."):
+                    add_name_to_student_sheet(class_name, new_student)
+                roster = pd.concat([roster, pd.DataFrame([{"Name": new_student.strip().upper()}])], ignore_index=True)
+                roster.to_csv(ROSTER_FILE, index=False)
+                st.success(f"Added {new_student.strip().upper()} to {class_name} and sent to Google Sheet Student tab")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Google Sheet failed, name was not added: {e}")
 
 if len(roster) > 0:
     st.write(f"Students in {class_name}: {len(roster)}")
@@ -103,10 +164,15 @@ if len(roster) > 0:
     st.write("Remove a student who left the class:")
     name_to_remove = st.selectbox("Choose student to remove from Class List", roster["Name"].tolist(), key="remove_roster")
     if st.button("Remove from Class List FOREVER"):
-        roster = roster[roster["Name"] != name_to_remove]
-        roster.to_csv(ROSTER_FILE, index=False)
-        st.success(f"Removed {name_to_remove} from {class_name} forever.")
-        st.rerun()
+        try:
+            with st.spinner("Deleting name from Google Sheet..."):
+                remove_name_from_student_sheet(class_name, name_to_remove)
+            roster = roster[roster["Name"] != name_to_remove]
+            roster.to_csv(ROSTER_FILE, index=False)
+            st.success(f"Removed {name_to_remove} from {class_name} forever, also from Google Sheet Student tab.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Google Sheet failed, name was not removed: {e}")
 else:
     st.info("No class list yet. Type names above once, then you will never type them again.")
 
@@ -164,9 +230,9 @@ else:
                 with st.spinner("Sending whole class to Google Sheet..."):
                     sync_class_to_sheet(today, class_name, new_rows)
                 st.success(f"Saved! All {len(new_df)} students marked for {class_name} on {today} and sent to Google Sheet")
+                st.rerun()
             except Exception as e:
-                st.warning(f"Saved to CSV, but Google Sheet failed: {e}")
-            st.rerun()
+                st.error(f"Saved to CSV, but Google Sheet failed: {e}")
 
 st.divider()
 st.subheader("Add One New Student (Not in list)")
@@ -197,11 +263,12 @@ with st.form(f"single_form_{safe_name}", clear_on_submit=True):
                 r = pd.concat([r, pd.DataFrame([{"Name": clean_name}])], ignore_index=True)
                 r.to_csv(ROSTER_FILE, index=False)
             try:
+                add_name_to_student_sheet(class_name, clean_name)
                 sync_one_to_sheet(today, class_name, clean_name, status)
                 st.success(f"Saved! {clean_name} is {status} and sent to Google Sheet")
+                st.rerun()
             except Exception as e:
-                st.warning(f"Saved to CSV, but Google Sheet failed: {e}")
-            st.rerun()
+                st.error(f"Saved to CSV, but Google Sheet failed: {e}")
 
 st.divider()
 st.subheader("Today's List")
@@ -235,9 +302,9 @@ if os.path.exists(FILE):
             try:
                 delete_one_from_sheet(today, class_name, name_to_delete)
                 st.success(f"Deleted {name_to_delete} for today only, also from Google Sheet!")
+                st.rerun()
             except Exception as e:
-                st.warning(f"Deleted from CSV, but Google Sheet failed: {e}")
-            st.rerun()
+                st.error(f"Deleted from CSV, but Google Sheet failed: {e}")
     else:
         st.write("No students to delete yet.")
 else:
@@ -250,9 +317,9 @@ if st.button("Clear All Data"):
         with st.spinner("Clearing this class from Google Sheet..."):
             clear_class_from_sheet(class_name)
         st.success(f"Cleared {class_name} only, also from Google Sheet. Other classes are safe!")
+        st.rerun()
     except Exception as e:
-        st.warning(f"Cleared CSV, but Google Sheet failed: {e}")
-    st.rerun()
+        st.error(f"Cleared CSV, but Google Sheet failed: {e}")
 
 st.divider()
 st.subheader("Edit Student Name")
@@ -273,11 +340,13 @@ if os.path.exists(FILE):
                     data.at[idx, "Name"] = new_name.strip().upper()
                     data.to_csv(FILE, index=False)
                     try:
+                        remove_name_from_student_sheet(class_name, name_to_edit)
+                        add_name_to_student_sheet(class_name, new_name)
                         edit_name_in_sheet(today, class_name, name_to_edit, new_name, old_status)
                         st.success(f"Changed {name_to_edit} to {new_name.strip().upper()}, also in Google Sheet!")
+                        st.rerun()
                     except Exception as e:
-                        st.warning(f"Changed in CSV, but Google Sheet failed: {e}")
-                    st.rerun()
+                        st.error(f"Changed in CSV, but Google Sheet failed: {e}")
     else:
         st.write("No students to edit yet.")
 else:
